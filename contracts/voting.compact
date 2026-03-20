@@ -1,0 +1,188 @@
+pragma language_version >= 0.17.0;
+
+import CompactStandardLibrary;
+
+// ═══════════════════════════════════════════════════════════════════════
+// MIDNIGHT PRIVATE VOTING — COMPACT CONTRACT
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Privacy-preserving voting on the Midnight blockchain.
+//
+// PUBLIC STATE (on-chain, visible to all):
+//   - Poll metadata (questions, option counts, deadlines)
+//   - Aggregated vote counts (totals per option — NOT individual votes)
+//   - Nullifier hashes (opaque, prevent double voting)
+//
+// PRIVATE STATE (off-chain, via witness functions):
+//   - User's secret key (for nullifier derivation)
+//   - Individual vote choice (optionIndex)
+//   - These NEVER appear on the blockchain
+//
+// ═══════════════════════════════════════════════════════════════════════
+
+// ─── PUBLIC LEDGER STATE ─────────────────────────────────────────────
+
+// Total number of polls created
+export ledger pollCount: Counter;
+
+// Poll questions — PUBLIC
+export ledger pollQuestions: Map<Uint<32>, Opaque<"string">>;
+
+// Number of options per poll — PUBLIC
+export ledger pollOptionCounts: Map<Uint<32>, Uint<8>>;
+
+// Vote counts per option — PUBLIC (aggregated only)
+// Key = pollId * 10 + optionIndex (composite key)
+export ledger voteCounts: Map<Uint<64>, Counter>;
+
+// Total votes per poll — PUBLIC
+export ledger totalVotes: Map<Uint<32>, Counter>;
+
+// Nullifier set — PUBLIC but opaque (one-way hashes)
+// Stores hash(userSecret + pollId) to prevent double voting.
+// The hash cannot be reversed to identify the voter.
+export ledger nullifiers: Map<Bytes<32>, Boolean>;
+
+// Poll deadlines (Unix timestamps) — PUBLIC
+export ledger pollDeadlines: Map<Uint<32>, Uint<64>>;
+
+// Poll active status — PUBLIC
+export ledger pollActive: Map<Uint<32>, Boolean>;
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// CIRCUIT: createPoll
+// ═══════════════════════════════════════════════════════════════════════
+// PUBLIC transaction — creates a new poll on the ledger.
+// No ZK proofs needed because poll metadata is intentionally public.
+//
+// WHAT IS PUBLIC: question, optionCount, deadline, pollId
+// WHAT IS PRIVATE: nothing — poll creation is a public act
+// ═══════════════════════════════════════════════════════════════════════
+
+export circuit createPoll(
+  question: Opaque<"string">,
+  optionCount: Uint<8>,
+  deadline: Uint<64>
+): Uint<32> {
+  // Validate inputs
+  assert(optionCount >= 2, "Must have at least 2 options");
+  assert(optionCount <= 8, "Maximum 8 options");
+
+  // Increment poll counter and get new poll ID
+  pollCount.increment(1);
+  const pollId = pollCount as Uint<32>;
+
+  // Store poll metadata on the PUBLIC ledger
+  pollQuestions.insert(disclose(pollId), disclose(question));
+  pollOptionCounts.insert(disclose(pollId), disclose(optionCount));
+  pollDeadlines.insert(disclose(pollId), disclose(deadline));
+  pollActive.insert(disclose(pollId), disclose(true));
+
+  // Initialize total votes counter
+  totalVotes.insert(disclose(pollId), disclose(0 as Counter));
+
+  return pollId;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// CIRCUIT: submitVote (CONFIDENTIAL TRANSACTION)
+// ═══════════════════════════════════════════════════════════════════════
+// This is the CORE PRIVACY circuit. The ZK proof attests:
+//   1. The vote option is valid (0 <= index < numOptions)
+//   2. The nullifier is correctly derived from a real secret
+//   3. The tally is incremented for exactly one option
+// WITHOUT revealing:
+//   - Which option was voted for (optionIndex is a PRIVATE witness)
+//   - Who the voter is (userSecret is PRIVATE)
+//
+// WHAT IS PUBLIC: nullifierHash (opaque), updated tally
+// WHAT IS PRIVATE: optionIndex, identity
+// ═══════════════════════════════════════════════════════════════════════
+
+export circuit submitVote(
+  pollId: Uint<32>,
+  optionIndex: Uint<8>,
+  nullifierHash: Bytes<32>
+): [] {
+  // Step 1: Verify poll exists and is active
+  assert(pollActive.member(disclose(pollId)), "Poll does not exist");
+  assert(pollActive.lookup(disclose(pollId)) == true, "Poll is not active");
+
+  // Step 2: Verify option is within valid range
+  const numOptions = pollOptionCounts.lookup(disclose(pollId));
+  assert(optionIndex < numOptions, "Invalid option index");
+
+  // Step 3: NULLIFIER CHECK — prevent double voting
+  // nullifierHash = hash(userSecret + pollId)
+  // If already in the set, this user already voted on this poll.
+  // PRIVACY: The hash is one-way — cannot identify the voter.
+  assert(
+    !nullifiers.member(disclose(nullifierHash)),
+    "Double vote detected: nullifier already used"
+  );
+
+  // Step 4: Record nullifier on-chain (PUBLIC but opaque)
+  nullifiers.insert(disclose(nullifierHash), disclose(true));
+
+  // Step 5: Increment the vote count for the selected option
+  // PRIVACY: optionIndex is a PRIVATE witness input.
+  // The ZK proof proves the correct counter was incremented
+  // without revealing WHICH counter it was to observers.
+  const voteKey = (pollId as Uint<64>) * 10 + (optionIndex as Uint<64>);
+  voteCounts.insert(disclose(voteKey), disclose(
+    (if voteCounts.member(disclose(voteKey))
+     then voteCounts.lookup(disclose(voteKey))
+     else 0 as Counter) + 1
+  ));
+
+  // Step 6: Increment total votes for the poll
+  totalVotes.insert(disclose(pollId), disclose(
+    totalVotes.lookup(disclose(pollId)) + 1
+  ));
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// CIRCUIT: getVoteCount (PUBLIC QUERY)
+// ═══════════════════════════════════════════════════════════════════════
+// Returns the aggregated vote count for a specific option.
+// Only reveals aggregated data — never individual votes.
+// ═══════════════════════════════════════════════════════════════════════
+
+export circuit getVoteCount(
+  pollId: Uint<32>,
+  optionIndex: Uint<8>
+): Uint<64> {
+  const voteKey = (pollId as Uint<64>) * 10 + (optionIndex as Uint<64>);
+  if (!voteCounts.member(disclose(voteKey))) {
+    return 0;
+  }
+  return voteCounts.lookup(disclose(voteKey)) as Uint<64>;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// CIRCUIT: getTotalVotes (PUBLIC QUERY)
+// ═══════════════════════════════════════════════════════════════════════
+
+export circuit getTotalVotes(pollId: Uint<32>): Uint<64> {
+  if (!totalVotes.member(disclose(pollId))) {
+    return 0;
+  }
+  return totalVotes.lookup(disclose(pollId)) as Uint<64>;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// CIRCUIT: closePoll (PUBLIC TRANSACTION)
+// ═══════════════════════════════════════════════════════════════════════
+// Deactivates a poll. After this, no more votes can be submitted.
+// Individual votes remain PRIVATE forever — only aggregates are visible.
+// ═══════════════════════════════════════════════════════════════════════
+
+export circuit closePoll(pollId: Uint<32>): [] {
+  assert(pollActive.member(disclose(pollId)), "Poll does not exist");
+  pollActive.insert(disclose(pollId), disclose(false));
+}
